@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SNAKE: NEURAL ARMAGEDDON</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;900&display=swap');
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; font-family: 'Orbitron', sans-serif; color: #fff; }
+        
+        #hud {
+            position: absolute; top: 0; left: 0; width: 100%; padding: 25px;
+            display: flex; justify-content: space-between; z-index: 100; pointer-events: none;
+        }
+        .stat-panel {
+            background: rgba(0, 10, 30, 0.9); border-left: 5px solid #00f7ff;
+            padding: 15px 25px; backdrop-filter: blur(15px); box-shadow: 0 0 20px rgba(0,247,255,0.3);
+        }
+        .label { font-size: 10px; color: #00f7ff; letter-spacing: 2px; }
+        .value { font-size: 32px; font-weight: 900; text-shadow: 0 0 15px #00f7ff; }
+
+        #ai-console {
+            position: absolute; bottom: 20px; left: 20px; width: 240px; height: 180px;
+            border: 2px solid #00f7ff; border-radius: 15px; overflow: hidden;
+            z-index: 200; box-shadow: 0 0 30px #00f7ff; background: #000;
+        }
+        #webcam { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); visibility: hidden; position: absolute; }
+        #ai-canvas { width: 100%; height: 100%; transform: scaleX(-1); }
+
+        .overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.95); display: flex; flex-direction: column;
+            align-items: center; justify-content: center; z-index: 500; text-align: center;
+        }
+        h1 { font-size: 4rem; color: #00f7ff; text-shadow: 0 0 40px #00f7ff; margin: 0; }
+        .btn {
+            background: transparent; border: 2px solid #00f7ff; color: #00f7ff;
+            padding: 18px 60px; font-family: 'Orbitron'; cursor: pointer;
+            font-size: 1.3rem; margin-top: 30px; transition: 0.3s; letter-spacing: 5px;
+        }
+        .btn:hover { background: #00f7ff; color: #000; transform: scale(1.1); }
+        
+        #status-log { color: #ffcc00; margin-top: 20px; font-size: 14px; }
+        #countdown { font-size: 12rem; font-weight: 900; color: #ffcc00; display: none; }
+
+        /* Estilo para el aviso de disparo */
+        #weapon-hint { color: #ff0044; font-size: 12px; margin-top: 10px; text-transform: uppercase; letter-spacing: 2px; }
+    </style>
+</head>
+<body>
+
+    <div id="hud">
+        <div class="stat-panel">
+            <div class="label">PUNTOS_NUCLEO</div>
+            <div id="ui-score" class="value">0000</div>
+        </div>
+        <div class="stat-panel" style="border-color: #ff0044;">
+            <div class="label">SISTEMA_ARMAS</div>
+            <div id="ui-weapon" class="value" style="color:#ff0044; font-size: 16px;">ESPERANDO_GESTO...</div>
+        </div>
+    </div>
+
+    <div id="ai-console">
+        <video id="webcam" playsinline></video>
+        <canvas id="ai-canvas"></canvas>
+    </div>
+
+    <div id="menu-start" class="overlay">
+        <h1>ARMAGEDDON</h1>
+        <p style="color: #666; letter-spacing: 5px;">INCLINA LA CABEZA PARA PILOTAR</p>
+        <p style="color: #00f7ff; font-size: 14px; margin-top: 10px;"><b>¡ABRE LA BOCA PARA DISPARAR PLASMA!</b></p>
+        <div id="status-log">SINCRONIZANDO BIOMETRÍA...</div>
+        <button id="start-btn" class="btn" style="display:none" onclick="app.preStart()">INICIAR PROTOCOLO</button>
+    </div>
+
+    <div id="countdown-screen" class="overlay" style="display:none">
+        <div id="countdown">3</div>
+        <p style="color:#ffcc00; margin-top: 20px;">¡AJUSTA TU POSICIÓN CENTRAL!</p>
+    </div>
+
+    <div id="menu-over" class="overlay" style="display:none">
+        <h2 style="color:#ff0044; font-size: 4rem;">CORE_TERMINATED</h2>
+        <button class="btn" onclick="location.reload()">RE-LINK</button>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <script>
+    const app = {
+        active: false,
+        score: 0,
+        arenaSize: { w: 600, h: 400 },
+        centerPos: { x: 0.5, y: 0.5 },
+        // 3D
+        scene: null, camera: null, renderer: null,
+        head: null, bodyParts: [], posHistory: [], food: null,
+        bullets: [], obstacles: [],
+        moveSpeed: 1.2,
+        direction: new THREE.Vector3(1, 0, 0),
+        targetDir: new THREE.Vector3(1, 0, 0),
+        shake: 0,
+        // IA
+        lastMouthState: false,
+
+        async init() {
+            this.setup3D();
+            await this.setupAI();
+        },
+
+        setup3D() {
+            this.scene = new THREE.Scene();
+            this.scene.background = new THREE.Color(0x000105);
+            this.camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 5000);
+            this.renderer = new THREE.WebGLRenderer({ antialias: true });
+            this.renderer.setSize(window.innerWidth, window.innerHeight);
+            document.body.appendChild(this.renderer.domElement);
+
+            // Jaula Láser
+            const cage = new THREE.LineSegments(
+                new THREE.EdgesGeometry(new THREE.BoxGeometry(this.arenaSize.w, 10, this.arenaSize.h)),
+                new THREE.LineBasicMaterial({ color: 0x00f7ff, transparent: true, opacity: 0.3 })
+            );
+            this.scene.add(cage);
+
+            this.scene.add(new THREE.GridHelper(1500, 100, 0x00f7ff, 0x001122));
+            const stars = [];
+            for(let i=0; i<10000; i++) stars.push(Math.random()*4000-2000, Math.random()*2000-1000, Math.random()*4000-2000);
+            const starGeo = new THREE.BufferGeometry();
+            starGeo.setAttribute('position', new THREE.Float32BufferAttribute(stars, 3));
+            this.scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({color: 0xffffff, size: 0.8})));
+
+            this.scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+            this.camera.position.set(0, 200, 250);
+        },
+
+        async setupAI() {
+            try {
+                const fm = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+                fm.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+                fm.onResults((r) => this.onFaceResults(r));
+
+                const cam = new Camera(document.getElementById('webcam'), {
+                    onFrame: async () => await fm.send({image: document.getElementById('webcam')}),
+                    width: 640, height: 480
+                });
+
+                await cam.start();
+                document.getElementById('status-log').innerText = "BIOMETRÍA ARMADA Y LISTA.";
+                document.getElementById('start-btn').style.display = "block";
+            } catch (e) {
+                document.getElementById('status-log').innerText = "ERROR DE SISTEMA: FALLO DE CÁMARA.";
+            }
+        },
+
+        onFaceResults(results) {
+            const canvas = document.getElementById('ai-canvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = 640; canvas.height = 480;
+            ctx.clearRect(0,0,640,480);
+
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                const points = results.multiFaceLandmarks[0];
+                const nose = points[1]; 
+                
+                // Detección de Boca (Puntos 13 y 14 son los labios internos)
+                const upperLip = points[13];
+                const lowerLip = points[14];
+                const mouthDist = Math.abs(upperLip.y - lowerLip.y);
+                const isMouthOpen = mouthDist > 0.05; // Umbral de disparo
+
+                // Visualización IA
+                ctx.strokeStyle = isMouthOpen ? "#ff0044" : "#00f7ff";
+                ctx.lineWidth = 2;
+                ctx.beginPath(); ctx.arc(this.centerPos.x * 640, this.centerPos.y * 480, 50, 0, Math.PI*2); ctx.stroke();
+                ctx.fillStyle = isMouthOpen ? "#ff0044" : "#ffcc00";
+                ctx.beginPath(); ctx.arc(nose.x * 640, nose.y * 480, 8, 0, Math.PI*2); ctx.fill();
+
+                if (!this.active) {
+                    this.centerPos.x = nose.x; this.centerPos.y = nose.y;
+                    return;
+                }
+
+                // Disparo (Solo una vez por apertura)
+                if (isMouthOpen && !this.lastMouthState) {
+                    this.fireWeapon();
+                    document.getElementById('ui-weapon').innerText = "!!! DISPARANDO !!!";
+                } else if (!isMouthOpen) {
+                    document.getElementById('ui-weapon').innerText = "SISTEMA CARGADO";
+                }
+                this.lastMouthState = isMouthOpen;
+
+                // Control de Dirección
+                const dx = nose.x - this.centerPos.x;
+                const dy = nose.y - this.centerPos.y;
+                const threshold = 0.08; 
+
+                if (Math.abs(dx) > threshold || Math.abs(dy) * 1.2 > threshold) {
+                    if (Math.abs(dx) > Math.abs(dy) * 1.2) {
+                        this.targetDir.set(dx > 0 ? -1 : 1, 0, 0);
+                    } else {
+                        this.targetDir.set(0, 0, dy > 0 ? 1 : -1);
+                    }
+                }
+            }
+        },
+
+        preStart() {
+            document.getElementById('menu-start').style.display = 'none';
+            document.getElementById('countdown-screen').style.display = 'flex';
+            const countEl = document.getElementById('countdown');
+            countEl.style.display = 'block';
+            
+            let timer = 3;
+            const interval = setInterval(() => {
+                timer--;
+                countEl.innerText = timer;
+                if(timer === 0) {
+                    clearInterval(interval);
+                    document.getElementById('countdown-screen').style.display = 'none';
+                    this.start();
+                }
+            }, 1000);
+        },
+
+        start() {
+            this.active = true;
+            this.score = 0;
+            this.moveSpeed = 1.2;
+            this.bullets = []; this.obstacles = []; this.posHistory = []; this.bodyParts = [];
+
+            const headGeo = new THREE.BoxGeometry(6, 6, 10);
+            this.head = new THREE.Mesh(headGeo, new THREE.MeshPhongMaterial({ color: 0xffffff, emissive: 0x00f7ff }));
+            this.scene.add(this.head);
+
+            for(let i=0; i<15; i++) this.addBodyPart();
+            this.spawnFood();
+            for(let i=0; i<10; i++) this.spawnObstacle();
+            
+            this.animate();
+        },
+
+        addBodyPart() {
+            const part = new THREE.Mesh(new THREE.SphereGeometry(2.5), new THREE.MeshPhongMaterial({ color: 0x00f7ff, transparent: true, opacity: 0.8 }));
+            this.bodyParts.push(part);
+            this.scene.add(part);
+        },
+
+        spawnFood() {
+            if(this.food) this.scene.remove(this.food);
+            this.food = new THREE.Mesh(new THREE.OctahedronGeometry(8), new THREE.MeshPhongMaterial({ color: 0x00f7ff, emissive: 0x005577 }));
+            this.food.position.set(Math.random()*this.arenaSize.w - this.arenaSize.w/2, 0, Math.random()*this.arenaSize.h - this.arenaSize.h/2);
+            this.scene.add(this.food);
+        },
+
+        spawnObstacle() {
+            const obs = new THREE.Mesh(new THREE.SphereGeometry(6), new THREE.MeshPhongMaterial({ color: 0xff0044, emissive: 0x550011 }));
+            obs.position.set(Math.random()*this.arenaSize.w - this.arenaSize.w/2, 0, Math.random()*this.arenaSize.h - this.arenaSize.h/2);
+            this.obstacles.push(obs);
+            this.scene.add(obs);
+        },
+
+        fireWeapon() {
+            const b = new THREE.Mesh(new THREE.SphereGeometry(2), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+            b.position.copy(this.head.position);
+            b.userData = { vel: this.direction.clone().multiplyScalar(4.0) };
+            this.bullets.push(b);
+            this.scene.add(b);
+            this.sound(1200, 0.1, 'square');
+            // Retroceso visual
+            this.head.position.sub(this.direction.clone().multiplyScalar(5));
+        },
+
+        update() {
+            if(!this.active) return;
+
+            this.direction.lerp(this.targetDir, 0.15).normalize();
+            this.head.position.add(this.direction.clone().multiplyScalar(this.moveSpeed));
+            this.head.lookAt(this.head.position.clone().add(this.direction));
+
+            // Colisión Límites
+            if(Math.abs(this.head.position.x) > this.arenaSize.w/2 || Math.abs(this.head.position.z) > this.arenaSize.h/2) return this.gameOver();
+
+            // Balas vs Obstáculos
+            this.bullets.forEach((b, bi) => {
+                b.position.add(b.userData.vel);
+                this.obstacles.forEach((o, oi) => {
+                    if(b.position.distanceTo(o.position) < 10) {
+                        this.scene.remove(o); this.obstacles.splice(oi, 1);
+                        this.scene.remove(b); this.bullets.splice(bi, 1);
+                        this.score += 50;
+                        this.shake = 10;
+                        this.sound(200, 0.2, 'sawtooth');
+                        this.spawnObstacle();
+                    }
+                });
+                if(b.position.length() > 2000) { this.scene.remove(b); this.bullets.splice(bi, 1); }
+            });
+
+            // Nave vs Obstáculos
+            this.obstacles.forEach(o => {
+                if(this.head.position.distanceTo(o.position) < 10) this.gameOver();
+            });
+
+            // Historia y Cuerpo
+            this.posHistory.unshift(this.head.position.clone());
+            if(this.posHistory.length > 1000) this.posHistory.pop();
+            this.bodyParts.forEach((p, i) => {
+                const idx = (i + 1) * 6;
+                if(this.posHistory[idx]) p.position.lerp(this.posHistory[idx], 0.25);
+            });
+
+            // Comer
+            if(this.head.position.distanceTo(this.food.position) < 12) {
+                this.score += 10;
+                document.getElementById('ui-score').innerText = this.score;
+                this.addBodyPart(); this.spawnFood();
+                this.moveSpeed += 0.03;
+                this.sound(800, 0.1, 'sine');
+            }
+
+            // Cámara y Shake
+            const camTarget = this.head.position.clone().add(new THREE.Vector3(0, 250, 300));
+            if(this.shake > 0) {
+                camTarget.add(new THREE.Vector3(Math.random()*this.shake, 0, Math.random()*this.shake));
+                this.shake--;
+            }
+            this.camera.position.lerp(camTarget, 0.08);
+            this.camera.lookAt(this.head.position);
+        },
+
+        sound(freq, dur, type) {
+            try {
+                const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = type; osc.frequency.value = freq;
+                gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+                osc.connect(gain); gain.connect(audioCtx.destination);
+                osc.start(); osc.stop(audioCtx.currentTime + dur);
+            } catch(e){}
+        },
+
+        gameOver() {
+            this.active = false;
+            document.getElementById('menu-over').style.display = 'flex';
+            this.sound(100, 1, 'sawtooth');
+        },
+
+        animate() {
+            requestAnimationFrame(() => this.animate());
+            this.update();
+            this.renderer.render(this.scene, this.camera);
+            if(this.food) this.food.rotation.y += 0.08;
+            this.obstacles.forEach(o => o.rotation.x += 0.02);
+        }
+    };
+
+    app.init();
+    </script>
+</body>
+</html>
